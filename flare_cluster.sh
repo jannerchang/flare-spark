@@ -24,20 +24,28 @@ Cluster options:
   --memory-limit LIMIT         Optional native serving memory limit.
   --dry-run                    Print the launch flow; no SSH, Docker or file writes.
 
-Dual-CX7 defaults (CLI options override environment defaults):
-  MAX_CONCURRENCY=8 MTP_DRAFT_TOKENS=3 NO_MTP_ADAPTIVE_VERIFICATION=1
-  Set NO_MTP_ADAPTIVE_VERIFICATION=0 to retain adaptive verification.
-  DUAL_CX7_IFACES=iface0,iface1 overrides NCCL_SOCKET_IFNAME on all nodes;
-  otherwise use each node's discovered fabric interface.
+Dual-CX7 NCCL profile (opt-in; inert unless --dual-cx7-nccl is given):
+  --dual-cx7-nccl             Inject NCCL defaults tuned for dual ConnectX-7
+                              adapters into every ignition and flare container.
   NCCL_IB_HCA=mlx5_0,mlx5_1 NCCL_IB_MERGE_NICS=1 NCCL_NET_GDR_LEVEL=SYS
   NCCL_IB_QPS_PER_CONNECTION=4 NCCL_IB_SPLIT_DATA_ON_QPS=1 NCCL_IB_GID_INDEX=3
-  NCCL settings do not override native Flare/B12X fabric discovery.
+  NCCL_SOCKET_IFNAME follows DUAL_CX7_IFACES or each node's discovered fabric
+  interface. Flare preparation uses gloo and serving uses native RoCE; no code
+  in this launcher's stack is known to read these variables. Provide them only
+  as insurance for an NCCL-linked path or future component.
 
-Official preparation options:
-  --max-concurrency N --mtp-draft-tokens N --prefill-chunk-size N
-  --image-concurrency N --compile-workers N --autotune-effort LEVEL
-  --speculative-token-capacity N --no-mtp --no-mtp-adaptive-verification
+Official preparation options (forwarded only when supplied):
+  --max-concurrency N          Applied to both ignition export and flare run
+  --mtp-draft-tokens N         Applied to both ignition export and flare run
+  --no-mtp-adaptive-verification  Applied to both ignition export and flare run
+  --mtp-adaptive-verification-alpha A  Serving only; needs no re-export
+  --prefill-chunk-size N --image-concurrency N --compile-workers N
+  --autotune-effort LEVEL --speculative-token-capacity N --no-mtp
   --no-context-parallel --no-stream-overlap --language-model-only
+
+Serving-only options (forwarded only when supplied, no re-export):
+  --scheduler-policy MODE --scheduler-terminal-value V --kv-cache-limit MODE
+  --embedding-table-storage MODE --embedding-table-cache-size SIZE
 
 First run: export on the head + join on peers, then serve on all ranks.
 Later runs: reuse the matching signed package. Ctrl-C stops this launch's ranks.
@@ -57,10 +65,7 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 IMAGE=$1 HEAD_IP=$2; shift 2
 WORKERS='' MODEL='' DATA='' ALIAS='' MEMORY=''
 PREP_PORT=29630 MASTER_PORT=29800 HTTP_HOST=0.0.0.0 HTTP_PORT=8000
-SYNC=false FRESH=false DRY=false
-MAX_CONCURRENCY="${MAX_CONCURRENCY:-8}"
-MTP_DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-3}"
-NO_MTP_ADAPTIVE_VERIFICATION="${NO_MTP_ADAPTIVE_VERIFICATION:-1}"
+SYNC=false FRESH=false DRY=false DUAL_CX7_NCCL=false
 PREP_ARGS=() SERVE_ARGS=()
 while (($#)); do
   if [[ "$1" == --*=* ]]; then set -- "${1%%=*}" "${1#*=}" "${@:2}"; fi
@@ -74,14 +79,19 @@ while (($#)); do
     --port) value "$@"; HTTP_PORT=$2; shift 2 ;;
     --served-model-name) value "$@"; ALIAS=$2; shift 2 ;;
     --memory-limit) value "$@"; MEMORY=$2; shift 2 ;;
-    --max-concurrency) value "$@"; MAX_CONCURRENCY=$2; shift 2 ;;
-    --mtp-draft-tokens) value "$@"; MTP_DRAFT_TOKENS=$2; shift 2 ;;
+    --max-concurrency|--mtp-draft-tokens)
+      value "$@"; PREP_ARGS+=("$1" "$2"); SERVE_ARGS+=("$1" "$2"); shift 2 ;;
     --prefill-chunk-size|--image-concurrency|--compile-workers|--autotune-effort|--speculative-token-capacity)
       value "$@"; PREP_ARGS+=("$1" "$2"); shift 2 ;;
+    --mtp-adaptive-verification-alpha)
+      value "$@"; SERVE_ARGS+=("$1" "$2"); shift 2 ;;
     --no-mtp) PREP_ARGS+=("$1"); shift ;;
-    --no-mtp-adaptive-verification) NO_MTP_ADAPTIVE_VERIFICATION=1; shift ;;
+    --no-mtp-adaptive-verification) PREP_ARGS+=("$1"); SERVE_ARGS+=("$1"); shift ;;
     --no-context-parallel|--no-stream-overlap|--language-model-only)
       PREP_ARGS+=("$1"); shift ;;
+    --scheduler-policy|--scheduler-terminal-value|--kv-cache-limit|--embedding-table-storage|--embedding-table-cache-size)
+      value "$@"; SERVE_ARGS+=("$1" "$2"); shift 2 ;;
+    --dual-cx7-nccl) DUAL_CX7_NCCL=true; shift ;;
     --sync-image) SYNC=true; shift ;;
     --fresh) FRESH=true; shift ;;
     --dry-run) DRY=true; shift ;;
@@ -89,16 +99,6 @@ while (($#)); do
     *) fail "Unknown option: $1" ;;
   esac
 done
-[[ "$MAX_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || fail 'MAX_CONCURRENCY must be a positive integer'
-[[ "$MTP_DRAFT_TOKENS" =~ ^[0-9]+$ ]] || fail 'MTP_DRAFT_TOKENS must be a nonnegative integer'
-[[ "$NO_MTP_ADAPTIVE_VERIFICATION" == 0 || "$NO_MTP_ADAPTIVE_VERIFICATION" == 1 ]] \
-  || fail 'NO_MTP_ADAPTIVE_VERIFICATION must be 0 or 1'
-PREP_ARGS+=(--max-concurrency "$MAX_CONCURRENCY" --mtp-draft-tokens "$MTP_DRAFT_TOKENS")
-SERVE_ARGS+=(--max-concurrency "$MAX_CONCURRENCY" --mtp-draft-tokens "$MTP_DRAFT_TOKENS")
-if [[ "$NO_MTP_ADAPTIVE_VERIFICATION" == 1 ]]; then
-  PREP_ARGS+=(--no-mtp-adaptive-verification)
-  SERVE_ARGS+=(--no-mtp-adaptive-verification)
-fi
 [[ -n "$WORKERS" && -n "$MODEL" && -n "$DATA" ]] || fail '--workers, --model and --state-dir are required'
 [[ "$HEAD_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'HEAD_IP must be a reachable fabric IPv4 address'
 [[ "$DATA" == /* && "$DATA" != / && "$DATA" != *','* && "$DATA" != *$'\n'* ]] || fail '--state-dir must be an absolute path without commas/newlines'
@@ -119,32 +119,37 @@ if [[ -n "$MEMORY" ]]; then SERVE_ARGS+=(--memory-limit "$MEMORY"); fi
 # for these trusted Flare containers; retain the explicit user/device/cap limits.
 # This is a container launch setting, not an image or model-computation change.
 CONTAINER_SECURITY=(--security-opt seccomp=unconfined)
-NCCL_ENV=(
-  -e "NCCL_IB_HCA=${NCCL_IB_HCA:-mlx5_0,mlx5_1}"
-  -e "NCCL_IB_MERGE_NICS=${NCCL_IB_MERGE_NICS:-1}"
-  -e "NCCL_NET_GDR_LEVEL=${NCCL_NET_GDR_LEVEL:-SYS}"
-  -e "NCCL_IB_QPS_PER_CONNECTION=${NCCL_IB_QPS_PER_CONNECTION:-4}"
-  -e "NCCL_IB_SPLIT_DATA_ON_QPS=${NCCL_IB_SPLIT_DATA_ON_QPS:-1}"
-  -e "NCCL_IB_GID_INDEX=${NCCL_IB_GID_INDEX:-3}"
-)
+NCCL_ENV=()
+if $DUAL_CX7_NCCL; then
+  NCCL_ENV=(
+    -e "NCCL_IB_HCA=${NCCL_IB_HCA:-mlx5_0,mlx5_1}"
+    -e "NCCL_IB_MERGE_NICS=${NCCL_IB_MERGE_NICS:-1}"
+    -e "NCCL_NET_GDR_LEVEL=${NCCL_NET_GDR_LEVEL:-SYS}"
+    -e "NCCL_IB_QPS_PER_CONNECTION=${NCCL_IB_QPS_PER_CONNECTION:-4}"
+    -e "NCCL_IB_SPLIT_DATA_ON_QPS=${NCCL_IB_SPLIT_DATA_ON_QPS:-1}"
+    -e "NCCL_IB_GID_INDEX=${NCCL_IB_GID_INDEX:-3}"
+  )
+fi
 
 # The preview is deliberately side-effect free and needs no local model or GPU.
 if $DRY; then
-  NCCL_ENV+=(-e "NCCL_SOCKET_IFNAME=${DUAL_CX7_IFACES:-<per-node-discovered-interface>}")
+  if $DUAL_CX7_NCCL; then
+    NCCL_ENV+=(-e "NCCL_SOCKET_IFNAME=${DUAL_CX7_IFACES:-<per-node-discovered-interface>}")
+  fi
   say "One image: $IMAGE; $RANKS ranks; commands are issued only on the head."
   say 'If no matching package exists, prepare it:'
-  show docker run "${CONTAINER_SECURITY[@]}" "${NCCL_ENV[@]}" --entrypoint /opt/venv/bin/ignition "$IMAGE" export "$MODEL" \
-    --ranks "$RANKS" --rendezvous "$HEAD_IP:$PREP_PORT" --gpus 0 "${PREP_ARGS[@]}"
+  show docker run "${CONTAINER_SECURITY[@]}" ${NCCL_ENV[@]+"${NCCL_ENV[@]}"} --entrypoint /opt/venv/bin/ignition "$IMAGE" export "$MODEL" \
+    --ranks "$RANKS" --rendezvous "$HEAD_IP:$PREP_PORT" --gpus 0 ${PREP_ARGS[@]+"${PREP_ARGS[@]}"}
   for i in "${!PEERS[@]}"; do
-    show ssh "${PEERS[$i]}" docker run "${CONTAINER_SECURITY[@]}" "${NCCL_ENV[@]}" --entrypoint /opt/venv/bin/ignition "$IMAGE" \
+    show ssh "${PEERS[$i]}" docker run "${CONTAINER_SECURITY[@]}" ${NCCL_ENV[@]+"${NCCL_ENV[@]}"} --entrypoint /opt/venv/bin/ignition "$IMAGE" \
       join "$HEAD_IP:$PREP_PORT" --rank "$((i+1))" --ranks "$RANKS" --gpu 0
   done
   say 'Then verify the locally signed package and start its serving ranks:'
-  show docker run "${CONTAINER_SECURITY[@]}" "${NCCL_ENV[@]}" --entrypoint /usr/local/bin/flare "$IMAGE" run '<prepared-package>' \
-    --rank 0 --rendezvous "$HEAD_IP:$MASTER_PORT" "${SERVE_ARGS[@]}" --host "$HTTP_HOST" --port "$HTTP_PORT"
+  show docker run "${CONTAINER_SECURITY[@]}" ${NCCL_ENV[@]+"${NCCL_ENV[@]}"} --entrypoint /usr/local/bin/flare "$IMAGE" run '<prepared-package>' \
+    --rank 0 --rendezvous "$HEAD_IP:$MASTER_PORT" ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} --host "$HTTP_HOST" --port "$HTTP_PORT"
   for i in "${!PEERS[@]}"; do
-    show ssh "${PEERS[$i]}" docker run "${CONTAINER_SECURITY[@]}" "${NCCL_ENV[@]}" --entrypoint /usr/local/bin/flare "$IMAGE" run \
-      --rank "$((i+1))" --rendezvous "$HEAD_IP:$MASTER_PORT" "${SERVE_ARGS[@]}"
+    show ssh "${PEERS[$i]}" docker run "${CONTAINER_SECURITY[@]}" ${NCCL_ENV[@]+"${NCCL_ENV[@]}"} --entrypoint /usr/local/bin/flare "$IMAGE" run \
+      --rank "$((i+1))" --rendezvous "$HEAD_IP:$MASTER_PORT" ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"}
   done
   exit 0
 fi
@@ -302,7 +307,7 @@ done
 # ── 04 / Existing package identity and official configuration ─────────────────
 # Only small metadata is read for package reuse; never scan all model weights.
 KEY=$({
-  printf '%s\0' "$IMAGE_ID" "$MODEL" "$RANKS" "${PREP_ARGS[@]}"
+  printf '%s\0' "$IMAGE_ID" "$MODEL" "$RANKS" ${PREP_ARGS[@]+"${PREP_ARGS[@]}"}
   if ((${#MODEL_MOUNT[@]})); then
     for f in config.json model.safetensors.index.json quantization_config.json tokenizer_config.json; do
       if [[ -f "$MODEL/$f" ]]; then sha256sum -- "$MODEL/$f"; fi
@@ -448,7 +453,8 @@ start() {
   local n=$1 phase=$2 executable=$3; shift 3
   local name="$RUN_ID-$phase-r$n"
   local cmd=(docker run --pull never -d --name "$name" --label "flare.cluster.launch=$RUN_ID"
-    "${NCCL_ENV[@]}" -e "NCCL_SOCKET_IFNAME=${DUAL_CX7_IFACES:-${RDMA_NETDEVS[$n]}}"
+    ${NCCL_ENV[@]+"${NCCL_ENV[@]}"}
+    ${DUAL_CX7_NCCL:+-e} ${DUAL_CX7_NCCL:+"NCCL_SOCKET_IFNAME=${DUAL_CX7_IFACES:-${RDMA_NETDEVS[$n]}}"}
     --user "${USERS[$n]}" --network host --ipc host "${CONTAINER_SECURITY[@]}"
     --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1
     --stop-timeout 60 --entrypoint "$executable")
@@ -614,7 +620,7 @@ if [[ -z "$PACKAGE" ]]; then
   fi
   start 0 prepare /opt/venv/bin/ignition export "$MODEL_INPUT" \
     --config /state/preparation/config.toml --ranks "$RANKS" --rendezvous "$HEAD_IP:$PREP_PORT" --gpus 0 \
-    "${PREP_ARGS[@]}" "${EXPORT_ARGS[@]}" --verbose
+    ${PREP_ARGS[@]+"${PREP_ARGS[@]}"} "${EXPORT_ARGS[@]}" --verbose
   follow 0
   wait_for_head_port "$PREP_PORT" 'Preparation head exited before rendezvous opened'
   for ((n=1;n<RANKS;n++)); do
@@ -660,12 +666,12 @@ TRUST_ARGS=(--publisher-keys /public/development-publisher.json --trust-store /r
 HEAD_ARGS=(--host "$HTTP_HOST" --port "$HTTP_PORT")
 if [[ -n "$ALIAS" ]]; then HEAD_ARGS+=(--served-model-name "$ALIAS"); fi
 start 0 serve /usr/local/bin/flare run "$PACKAGE_ARG" "${TRUST_ARGS[@]}" \
-  --rank 0 --rendezvous "$HEAD_IP:$MASTER_PORT" --gpus 0 "${SERVE_ARGS[@]}" "${HEAD_ARGS[@]}"
+  --rank 0 --rendezvous "$HEAD_IP:$MASTER_PORT" --gpus 0 ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} "${HEAD_ARGS[@]}"
 follow 0
 wait_for_head_port "$MASTER_PORT" 'Serving head exited before rendezvous opened'
 for ((n=1;n<RANKS;n++)); do
   start "$n" serve /usr/local/bin/flare run "${TRUST_ARGS[@]}" \
-    --rank "$n" --rendezvous "$HEAD_IP:$MASTER_PORT" --gpus 0 "${SERVE_ARGS[@]}"
+    --rank "$n" --rendezvous "$HEAD_IP:$MASTER_PORT" --gpus 0 ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"}
   follow "$n"
 done
 READY=false

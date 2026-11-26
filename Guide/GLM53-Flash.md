@@ -295,14 +295,20 @@ This most often occurs on the final-summary turn after an agent reaches its iter
 
 ### `Reasoning Effort` line is written into every prompt
 
-The shipped `chat_template.jinja` unconditionally writes `<|system|>Reasoning Effort: Max` (capitalized `reasoning_effort`, default `max`) at the head of every prompt, including turns where thinking is disabled. The recipe's `chat_template.patch.json` applies insertions to this official template but does not remove that line. A thinking-off reply can therefore still answer in a reasoning voice and may emit `</think>` (id 154842, also not an EOS).
+The shipped `chat_template.jinja` unconditionally writes `<|system|>Reasoning Effort: Max` (capitalized `reasoning_effort`, default `max`) at the head of every prompt, including turns where thinking is disabled. The prompt renderer recognizes integer effort values **1 through 100** on this engine; the checkpoint default is `max`. The recipe's `chat_template.patch.json` applies insertions to this official template but does not remove that line. A thinking-off reply can therefore still answer in a reasoning voice and may emit `</think>` (id 154842, also not an EOS).
 
 **Mitigations (client side):**
 
-- Pass a supported `reasoning_effort` value explicitly where the API accepts it, instead of relying on the default.
+- Pass a supported `reasoning_effort` integer explicitly, either as the native request option or as `chat_template_kwargs`:
+
+```json
+"reasoning_effort": 80
+```
+
+or `"chat_template_kwargs": {"reasoning_effort": 80}`. Values outside 1–100 are rejected by the engine. Do not rely on the checkpoint's default.
 - If thinking is off and a reply contains `</think>`, split on the first occurrence and treat the text after it as the answer.
 
-These checks were verified on the pinned recipe revision `d5fd9824593c2a70f6bdc001b39f16b4c5b3b0b4`. If upstream adds an EOS patch or a tool-call guard, retest before applying the client mitigations.
+The EOS list, template bytes, and tokenizer facts were verified on the pinned recipe revision `d5fd9824593c2a70f6bdc001b39f16b4c5b3b0b4`; the `reasoning_effort` acceptance range was verified against upstream `docs/api.md`. **Serving-core caveat:** cores exported from preparation sources older than NVIDIA/hyperflare-inference#129 (merged 2026-11-05) carry corrupted captured graphs whenever MTP speculation runs. The repeated/skipped-token and degenerate-output symptoms of that defect can resemble some behavior-class items above, so retest on a current core before diagnosing them as checkpoint properties. If upstream adds an EOS patch or a tool-call guard, retest before applying the client mitigations.
 
 ## References
 
