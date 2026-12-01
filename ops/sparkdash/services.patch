@@ -1,0 +1,68 @@
+--- a/.local/bin/spark-model
++++ b/.local/bin/spark-model
+@@ -522,5 +522,6 @@
+   if [ "$model" = 'GLM-5.3-Flash-NVIDIA-FP4-B12X' ] && b12x_runtime status | python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin)["active"])'; then echo "$B12X_PROFILE"; return; fi
+   case "$model" in
+-    "$GLM53_FLARE_API_MODEL") echo "$GLM53_FLARE_PROFILE" ;;
++    "$GLM53_FLARE_API_MODEL")
++      if "$GLM53_FLARE_SCRIPT" status >/dev/null 2>&1; then echo "$GLM53_FLARE_PROFILE"; fi ;;
+     "$QWEN_API_MODEL") echo "$QWEN_PROFILE" ;;
+     "$DS4_API_MODEL") echo "$Q2_PROFILE" ;;
+@@ -1032,8 +1033,8 @@
+     flare_ready=true
+   else
+-    flare_reason='Flare 双机预检未通过：请检查二进制、镜像、core、信任配置和单轨设备'
++    flare_reason='Flare 双机预检未通过：请检查Orbit 双节点、持久组和 core'
+   fi
+   [ "$active" != "$GLM53_FLARE_PROFILE" ] || flare_active=true
+-  flare="$(profile_json "$GLM53_FLARE_PROFILE" 'GLM-5.3-Flash NVIDIA FP4 · Flare 双机' 'NVIDIA FP4 / Flare (Helios Rust)' "$flare_ready" "$flare_ready" "$flare_ready" "$flare_reason" "$flare_active")"
++  flare="$(profile_json "$GLM53_FLARE_PROFILE" 'GLM-5.3-Flash NVIDIA FP4 · Flare 双机' 'NVIDIA FP4 / Flare Orbit · TP2' "$flare_ready" "$flare_ready" "$flare_ready" "$flare_reason" "$flare_active")"
+   python3 - "$active" "$api" "$q2" "$fp8_tp2" "$q3" "$vision_exp" "$glm53_exl3" "$glm53_nvfp4" "$qwen38_next" "$qwen38_27b_nvfp4" "$qwen38_27b_fp8" "$image_lab" "$glm53_tensorfold" "$qwen38_tensorfold" "$glm53_fp4_tf119" "$flare" <<'PY'
+ import json,sys
+@@ -1081,5 +1082,5 @@
+       [ -x "$GLM53_FLARE_SCRIPT" ] || { echo "GLM-5.3-Flash Flare entry is missing" >&2; return 1; }
+       SPARK_MODEL_LOCK_HELD=1 SPARK_MODEL_LEASE_HELD=1 "$GLM53_FLARE_SCRIPT" preflight || {
+-        echo "GLM-5.3-Flash Flare image or package are not ready on both Sparks" >&2
++        echo "GLM-5.3-Flash Flare Orbit group is not ready on both Sparks" >&2
+         return 1
+       }
+@@ -1313,4 +1314,9 @@
+   ocr) start_ocr ;;
+   stop-profile)
++    if [ "${2:-}" = "$GLM53_FLARE_PROFILE" ]; then
++      "$GLM53_FLARE_SCRIPT" stop || exit 1
++      audit "$GLM53_FLARE_PROFILE" stopped
++      exit 0
++    fi
+     [ "${2:-}" = "$B12X_PROFILE" ] || { echo "Unsupported conditional stop profile" >&2; exit 2; }
+     b12x_runtime stop
+--- a/.local/share/sparkdash/src/components/SparkPage/LlmModelsPanel.tsx
++++ b/.local/share/sparkdash/src/components/SparkPage/LlmModelsPanel.tsx
+@@ -316,5 +316,14 @@
+     const portIdx = l.port != null ? (spark.llmPorts ?? []).indexOf(l.port) : -1;
+     const live = portIdx >= 0 ? spark.metrics.llm?.[portIdx] : null;
+-    const serving = l.enabled !== false && Boolean(live?.available);
++    // These fixed host profiles share :8000. A port hit alone identifies none of them.
++    const modelIds: Record<string, string> = {
++      "glm53-flare-dual": "GLM-5.3-Flash-NVIDIA-FP4-Flare",
++      "glm53-fp4-tensorfold119": "glm-5.3-flash",
++      "glm53-tensorfold": "GLM-5.3-Flash-TensorFold-TR3",
++      "qwen38-tensorfold": "Qwen3.8-Flash-Next-TensorFold",
++    };
++    const expected = modelIds[l.id];
++    const serving = l.enabled !== false && Boolean(live?.available) && (!expected || live?.modelId === expected)
++      && (l.id !== "glm53-flare-dual" || state === "running");
+     const mine = job?.launcherId === l.id;
+     const pending = confirm?.id === l.id ? confirm : null;
+--- a/.local/share/sparkdash/server/llmlaunch/commands.js
++++ b/.local/share/sparkdash/server/llmlaunch/commands.js
+@@ -260,6 +260,7 @@
+   const body = ids
+     .map(
+-      (id) =>
+-        `P="$HOME/.cache/sparkdash/llm/${id}.pid"; loadpid; if alive; then echo "${id} RUNNING"; else echo "${id} STOPPED"; fi`
++      (id) => id === "glm53-flare-dual"
++        ? `rc=0; "$HOME/.local/bin/glm53-flare-dual.sh" status >/dev/null 2>&1 || rc=$?; case "$rc" in 0) echo 'glm53-flare-dual RUNNING';; 3) echo 'glm53-flare-dual STOPPED';; esac`
++        : `P="$HOME/.cache/sparkdash/llm/${id}.pid"; loadpid; if alive; then echo "${id} RUNNING"; else echo "${id} STOPPED"; fi`
+     )
+     .join("\n");
